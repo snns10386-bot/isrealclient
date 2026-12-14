@@ -30,7 +30,7 @@ public class ModMenuScreen extends Screen {
     @Override public boolean keyPressed(KeyEvent event) {
         if (rebinding != null) {
             if (event.key() != InputConstants.KEY_ESCAPE) {
-                rebinding.setKey(InputConstants.Type.KEYSYM.getOrCreate(event.key()));
+                rebinding.setKey(InputConstants.getKey(event));
                 KeyMapping.resetMapping();
                 this.minecraft.options.save();
             }
