@@ -10,37 +10,33 @@ import net.minecraft.client.input.KeyEvent;
 import net.minecraft.network.chat.Component;
 
 public class ModMenuScreen extends Screen {
-    static final int PW = 300, PH = 270;
+    static final int PW = 300, PH = 310;
     static final int BG = 0xF00B0B12, CARD = 0xFF171722, EDGE = 0xFF2A2A3A, TEXT = 0xFFFFFFFF, DIM = 0xFF8C8CA0;
     KeyMapping rebinding = null;
     int px, py;
 
     public ModMenuScreen() { super(Component.literal("Isreal Client")); }
 
+    Button bindButton(KeyMapping k, int x, int y) {
+        return Button.builder(Component.literal("[ " + k.getTranslatedKeyMessage().getString() + " ]"),
+            b -> { rebinding = k; b.setMessage(Component.literal("Press a key...")); })
+            .bounds(x, y, 110, 20).build();
+    }
+
     @Override protected void init() {
         px = width / 2 - PW / 2; py = height / 2 - PH / 2;
         int bx = px + PW - 20 - 110;
-        addRenderableWidget(Button.builder(bindLabel(IsrealClient.tellyKey),
-            b -> { rebinding = IsrealClient.tellyKey; b.setMessage(Component.literal("Press a key...")); })
-            .bounds(bx, py + 78, 110, 20).build());
-        addRenderableWidget(Button.builder(bindLabel(IsrealClient.godKey),
-            b -> { rebinding = IsrealClient.godKey; b.setMessage(Component.literal("Press a key...")); })
-            .bounds(bx, py + 128, 110, 20).build());
-        addRenderableWidget(new AbstractSliderButton(px + 20, py + 178, PW - 40, 20,
+        addRenderableWidget(bindButton(IsrealClient.tellyKey, bx, py + 78));
+        addRenderableWidget(bindButton(IsrealClient.godKey, bx, py + 128));
+        addRenderableWidget(bindButton(IsrealClient.freecamKey, bx, py + 178));
+        addRenderableWidget(new AbstractSliderButton(px + 20, py + 228, PW - 40, 20,
             Component.literal("Size: " + String.format("%.1f", IsrealClient.crosshairScale)),
             (IsrealClient.crosshairScale - 0.5) / 3.5) {
             @Override protected void updateMessage() { setMessage(Component.literal("Size: " + String.format("%.1f", 0.5 + value * 3.5))); }
             @Override protected void applyValue() { IsrealClient.crosshairScale = (float) (0.5 + value * 3.5); }
         });
-        addRenderableWidget(Button.builder(Component.literal("Scaffold: " + (IsrealClient.scaffoldOn ? "ON" : "OFF")),
-            b -> { IsrealClient.scaffoldOn = !IsrealClient.scaffoldOn; rebuildWidgets(); })
-            .bounds(px + 20, py + PH - 30, 120, 20).build());
         addRenderableWidget(Button.builder(Component.literal("Done"), b -> onClose())
-            .bounds(px + PW - 20 - 100, py + PH - 30, 100, 20).build());
-    }
-
-    Component bindLabel(KeyMapping k) {
-        return Component.literal("[ " + k.getTranslatedKeyMessage().getString() + " ]");
+            .bounds(px + PW / 2 - 50, py + PH - 30, 100, 20).build());
     }
 
     @Override public boolean keyPressed(KeyEvent event) {
@@ -76,9 +72,10 @@ public class ModMenuScreen extends Screen {
         g.text(this.font, st, px + PW / 2 - font.width(st) / 2, py + 28, IsrealClient.status().equals("IDLE") ? DIM : 0xFF55FF88, false);
         g.fill(px + 12, py + 42, px + PW - 12, py + 43, EDGE);
 
-        card(g, py + 52, 44, "TELLY BRIDGE", "Jump, flip, place under you");
+        card(g, py + 52, 44, "TELLY BRIDGE", "Straight line, 35 CPS");
         card(g, py + 102, 44, "GOD BRIDGE", "Backward, jump every 6 blocks");
-        card(g, py + 152, 52, "CROSSHAIR", "Resize your crosshair");
+        card(g, py + 152, 44, "FREECAM", "Look around while you bridge");
+        card(g, py + 202, 52, "CROSSHAIR", "Resize your crosshair");
 
         String hint = rebinding != null ? "Press any key  (ESC to cancel)" : "Click a bind, then press any key";
         g.text(this.font, hint, px + PW / 2 - font.width(hint) / 2, py + PH - 46, DIM, false);
