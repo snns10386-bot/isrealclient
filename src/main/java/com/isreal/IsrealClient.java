@@ -10,6 +10,7 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
+import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.phys.BlockHitResult;
@@ -24,7 +25,7 @@ public class IsrealClient implements ClientModInitializer {
     public static float camYaw, camPitch;
     enum Mode { OFF, TELLY, GOD }
     static Mode mode = Mode.OFF;
-    static float baseYaw; static double clickBank; static Vec3 lastJump = Vec3.ZERO;
+    static float baseYaw; static int lineY; static double clickBank; static Vec3 lastJump = Vec3.ZERO;
 
     public static String status() {
         String s = switch (mode) { case TELLY -> "TELLY BRIDGE ACTIVE"; case GOD -> "GOD BRIDGE ACTIVE"; default -> "IDLE"; };
@@ -43,7 +44,7 @@ public class IsrealClient implements ClientModInitializer {
     static void setFreeLook(LocalPlayer p, boolean on) {
         if (on == freeLook) return;
         if (on) { camYaw = p.getYRot(); camPitch = p.getXRot(); }
-        else if (mode == Mode.OFF) { p.setYRot(camYaw); p.setXRot(camPitch); }   // body follows the camera again
+        else if (mode == Mode.OFF) { p.setYRot(camYaw); p.setXRot(camPitch); }
         freeLook = on;
     }
 
@@ -72,10 +73,10 @@ public class IsrealClient implements ClientModInitializer {
             return;
         }
         mode = m;
-        baseYaw = Math.round(p.getYRot() / 90.0f) * 90.0f;     // straight line along the nearest 90
-        setFreeLook(p, true);                                  // you can look around while it bridges
+        baseYaw = Math.round(p.getYRot() / 90.0f) * 90.0f;     // straight along the nearest 90
+        lineY = p.blockPosition().below().getY();              // bridge stays on this level
         lastJump = p.position();
-        place(mc, p, 3);
+        setFreeLook(p, true);
     }
 
     static void release(Minecraft mc) {
@@ -84,61 +85,73 @@ public class IsrealClient implements ClientModInitializer {
         mc.options.keySprint.setDown(false);
     }
 
-    // TELLY: body locked straight forward, sprint-jump nonstop, blocks placed under you
+    // remove any sideways motion so you travel in a perfectly straight line
+    static void straighten(LocalPlayer p, Direction d) {
+        Vec3 v = p.getDeltaMovement();
+        double along = v.x * d.getStepX() + v.z * d.getStepZ();
+        p.setDeltaMovement(d.getStepX() * along, v.y, d.getStepZ() * along);
+    }
+
+    // TELLY: ground = sprint-jump forward. Air = face back at the edge and place.
     static void telly(Minecraft mc, LocalPlayer p) {
-        p.setYRot(baseYaw); p.setXRot(80);
+        Direction d = Direction.fromYRot(baseYaw);
+        straighten(p, d);
         mc.options.keyShift.setDown(false);
         mc.options.keySprint.setDown(true);
-        mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
         mc.options.keyJump.setDown(true);
-        place(mc, p, 3);
+        if (p.onGround()) {
+            p.setYRot(baseYaw); p.setXRot(30);
+            mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
+        } else {
+            p.setYRot(baseYaw + 180);
+            mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);   // momentum carries you
+        }
+        place(mc, p, d, 3);
     }
 
     // GOD: walk backward in a straight line, jump every 6 blocks
     static void god(Minecraft mc, LocalPlayer p) {
-        p.setYRot(baseYaw + 180); p.setXRot(78);
+        Direction d = Direction.fromYRot(baseYaw);
+        straighten(p, d);
+        p.setYRot(baseYaw + 180);
         mc.options.keyShift.setDown(false);
         mc.options.keyDown.setDown(true); mc.options.keyUp.setDown(false);
         boolean jump = p.position().distanceTo(lastJump) >= GOD_JUMP_EVERY && p.onGround();
         if (jump) lastJump = p.position();
         mc.options.keyJump.setDown(jump);
-        place(mc, p, 3);
-    }
-
-    // ~35 CPS right-click placing: under your feet, then under where you are about to be
-    static void place(Minecraft mc, LocalPlayer p, int max) {
-        if (!(p.getMainHandItem().getItem() instanceof BlockItem)) return;
-        clickBank += CPS / 20.0;
-        int clicks = Math.min((int) clickBank, max); clickBank -= (int) clickBank;
-        if (clicks <= 0) return;
-        Vec3 v = p.getDeltaMovement();
-        BlockPos[] targets = {
-            p.blockPosition().below(),
-            BlockPos.containing(p.getX() + v.x * 2, p.getY() - 1, p.getZ() + v.z * 2)
-        };
-        int placed = 0;
-        for (BlockPos t : targets) {
-            if (placed >= clicks) break;
-            BlockHitResult hit = hitFor(mc, t);
-            if (hit != null) { mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, hit); placed++; }
-        }
+        place(mc, p, d, 3);
     }
 
     static boolean open(Minecraft mc, BlockPos pos) { return mc.level.getBlockState(pos).canBeReplaced(); }
 
-    static BlockHitResult hitFor(Minecraft mc, BlockPos target) {
-        if (!open(mc, target)) return null;
-        Direction[] order = { Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST };
-        for (Direction d : order) {
-            BlockPos n = target.relative(d);
-            if (!open(mc, n)) {
-                Direction face = d.getOpposite();
-                Vec3 loc = new Vec3(n.getX() + 0.5 + face.getStepX() * 0.5,
-                                    n.getY() + 0.5 + face.getStepY() * 0.5,
-                                    n.getZ() + 0.5 + face.getStepZ() * 0.5);
-                return new BlockHitResult(loc, face, n, false);
+    // REAL bridging: place the next block in the line against the side face of the block behind it.
+    static void place(Minecraft mc, LocalPlayer p, Direction d, int max) {
+        if (!(p.getMainHandItem().getItem() instanceof BlockItem)) return;
+        clickBank += CPS / 20.0;
+        int clicks = Math.min((int) clickBank, max); clickBank -= (int) clickBank;
+        BlockPos standing = new BlockPos(Mth.floor(p.getX()), lineY, Mth.floor(p.getZ()));
+        for (int c = 0; c < clicks; c++) {
+            BlockPos support = null;
+            for (int k = -1; k <= 2; k++) {              // fills gaps behind you first, then the next ones ahead
+                BlockPos pos = standing.relative(d, k);
+                BlockPos sup = pos.relative(d.getOpposite());
+                if (open(mc, pos) && !open(mc, sup)) { support = sup; break; }
             }
+            if (support == null) return;
+            aim(p, support, d);
+            Vec3 loc = Vec3.atCenterOf(support).add(d.getStepX() * 0.5, 0.25, d.getStepZ() * 0.5);
+            mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, new BlockHitResult(loc, d, support, false));
         }
-        return null;
+    }
+
+    // camera angle: yaw straight back along the bridge, pitch worked out from your eye to the edge
+    static void aim(LocalPlayer p, BlockPos support, Direction d) {
+        Vec3 face = Vec3.atCenterOf(support).add(d.getStepX() * 0.5, 0.25, d.getStepZ() * 0.5);
+        Vec3 eye = p.getEyePosition();
+        double dy = face.y - eye.y;
+        double horiz = Math.max(0.35, Math.abs((face.x - eye.x) * d.getStepX() + (face.z - eye.z) * d.getStepZ()));
+        float pitch = (float) Math.toDegrees(Math.atan2(-dy, horiz));
+        p.setYRot(baseYaw + 180);
+        p.setXRot(Mth.clamp(pitch, 55f, 85f));
     }
 }
