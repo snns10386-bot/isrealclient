@@ -1,0 +1,1 @@
+{"required":false,"package":"com.isreal.mixin","compatibilityLevel":"JAVA_25","client":["HudMixin"],"injectors":{"defaultRequire":0}}
