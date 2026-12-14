@@ -80,7 +80,7 @@ public class IsrealClient implements ClientModInitializer {
         if (mode == Mode.OFF) { p.setYRot(camYaw); p.setXRot(camPitch); }   // you look where the camera was looking
     }
 
-    static boolean keyHeld(Minecraft mc, int key) { return InputConstants.isKeyDown(mc.getWindow(), key); }
+    static boolean keyHeld(Minecraft mc, int key) { return InputConstants.isKeyDown(key); }
 
     static void moveCam(Minecraft mc) {
         double f = 0, s = 0, y = 0;
