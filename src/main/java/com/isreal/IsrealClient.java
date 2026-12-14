@@ -10,7 +10,6 @@ import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
-import net.minecraft.util.Mth;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.phys.BlockHitResult;
@@ -18,19 +17,18 @@ import net.minecraft.world.phys.Vec3;
 
 public class IsrealClient implements ClientModInitializer {
     public static float crosshairScale = 1.0f;
+    public static final double CPS = 35.0;
     public static final double GOD_JUMP_EVERY = 6.0;
-    public static boolean scaffoldOn = false;
-    public static KeyMapping menuKey, tellyKey, godKey, scaffoldKey;
+    public static KeyMapping menuKey, tellyKey, godKey, freecamKey;
+    public static boolean freeLook = false;
+    public static float camYaw, camPitch;
     enum Mode { OFF, TELLY, GOD }
     static Mode mode = Mode.OFF;
-    static float baseYaw; static Vec3 lastJump = Vec3.ZERO;
+    static float baseYaw; static double clickBank; static Vec3 lastJump = Vec3.ZERO;
 
     public static String status() {
-        return switch (mode) {
-            case TELLY -> "TELLY BRIDGE ACTIVE";
-            case GOD -> "GOD BRIDGE ACTIVE";
-            default -> scaffoldOn ? "SCAFFOLD ACTIVE" : "IDLE";
-        };
+        String s = switch (mode) { case TELLY -> "TELLY BRIDGE ACTIVE"; case GOD -> "GOD BRIDGE ACTIVE"; default -> "IDLE"; };
+        return freeLook ? s + " + FREECAM" : s;
     }
 
     @Override public void onInitializeClient() {
@@ -38,37 +36,46 @@ public class IsrealClient implements ClientModInitializer {
         menuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.menu", InputConstants.KEY_U, cat));
         tellyKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.telly", InputConstants.KEY_R, cat));
         godKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.god", InputConstants.KEY_G, cat));
-        scaffoldKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.scaffold", InputConstants.KEY_Z, cat));
+        freecamKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.freecam", InputConstants.KEY_H, cat));
         ClientTickEvents.END_CLIENT_TICK.register(IsrealClient::tick);
     }
 
+    static void setFreeLook(LocalPlayer p, boolean on) {
+        if (on == freeLook) return;
+        if (on) { camYaw = p.getYRot(); camPitch = p.getXRot(); }
+        else if (mode == Mode.OFF) { p.setYRot(camYaw); p.setXRot(camPitch); }   // body follows the camera again
+        freeLook = on;
+    }
+
     static void tick(Minecraft mc) {
-        LocalPlayer p = mc.player; if (p == null || mc.level == null) { mode = Mode.OFF; return; }
+        LocalPlayer p = mc.player;
+        if (p == null || mc.level == null) { mode = Mode.OFF; freeLook = false; return; }
         if (mc.gui.screen() == null) {
             if (menuKey.consumeClick()) mc.setScreenAndShow(new ModMenuScreen());
-            if (tellyKey.consumeClick()) toggle(mc, Mode.TELLY);
-            if (godKey.consumeClick()) toggle(mc, Mode.GOD);
-            if (scaffoldKey.consumeClick()) scaffoldOn = !scaffoldOn;
+            if (tellyKey.consumeClick()) toggle(mc, p, Mode.TELLY);
+            if (godKey.consumeClick()) toggle(mc, p, Mode.GOD);
+            if (freecamKey.consumeClick()) setFreeLook(p, !freeLook);
         }
         switch (mode) {
             case TELLY -> telly(mc, p);
             case GOD -> god(mc, p);
-            default -> { if (scaffoldOn && mc.gui.screen() == null) placeUnderFeet(mc, p); }
+            default -> {}
         }
     }
 
-    static void toggle(Minecraft mc, Mode m) {
-        if (mode == m) {            // stop: release keys, halt, place nothing extra
+    static void toggle(Minecraft mc, LocalPlayer p, Mode m) {
+        if (mode == m) {                       // stop: release keys, halt, place nothing extra
             mode = Mode.OFF; release(mc);
-            Vec3 v = mc.player.getDeltaMovement();
-            mc.player.setDeltaMovement(0, v.y, 0);
+            Vec3 v = p.getDeltaMovement();
+            p.setDeltaMovement(0, v.y, 0);
+            setFreeLook(p, false);
             return;
         }
         mode = m;
-        baseYaw = Math.round(mc.player.getYRot() / 90.0f) * 90.0f;   // straighten to nearest 90
-        mc.player.setYRot(baseYaw);
-        lastJump = mc.player.position();
-        placeUnderFeet(mc, mc.player);
+        baseYaw = Math.round(p.getYRot() / 90.0f) * 90.0f;     // straight line along the nearest 90
+        setFreeLook(p, true);                                  // you can look around while it bridges
+        lastJump = p.position();
+        place(mc, p, 3);
     }
 
     static void release(Minecraft mc) {
@@ -77,55 +84,61 @@ public class IsrealClient implements ClientModInitializer {
         mc.options.keySprint.setDown(false);
     }
 
-    // smooth camera: move a fraction of the way toward the target each tick
-    static void look(LocalPlayer p, float yaw, float pitch, float rate) {
-        p.setYRot(p.getYRot() + Mth.wrapDegrees(yaw - p.getYRot()) * rate);
-        p.setXRot(p.getXRot() + (pitch - p.getXRot()) * rate);
-    }
-
-    // TELLY: jump forward, ease the camera back while airborne, ease forward on landing
+    // TELLY: body locked straight forward, sprint-jump nonstop, blocks placed under you
     static void telly(Minecraft mc, LocalPlayer p) {
+        p.setYRot(baseYaw); p.setXRot(80);
         mc.options.keyShift.setDown(false);
         mc.options.keySprint.setDown(true);
-        if (p.onGround()) {
-            look(p, baseYaw, 30, 0.45f);
-            mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
-            mc.options.keyJump.setDown(true);
-        } else {
-            look(p, baseYaw + 180, 80, 0.45f);
-            mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false); // momentum carries the jump
-            mc.options.keyJump.setDown(false);
-        }
-        placeUnderFeet(mc, p);
+        mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
+        mc.options.keyJump.setDown(true);
+        place(mc, p, 3);
     }
 
-    // GOD: walk backward, jump every 6 blocks
+    // GOD: walk backward in a straight line, jump every 6 blocks
     static void god(Minecraft mc, LocalPlayer p) {
+        p.setYRot(baseYaw + 180); p.setXRot(78);
         mc.options.keyShift.setDown(false);
-        look(p, baseYaw + 180, 78, 0.45f);
         mc.options.keyDown.setDown(true); mc.options.keyUp.setDown(false);
         boolean jump = p.position().distanceTo(lastJump) >= GOD_JUMP_EVERY && p.onGround();
         if (jump) lastJump = p.position();
         mc.options.keyJump.setDown(jump);
-        placeUnderFeet(mc, p);
+        place(mc, p, 3);
     }
 
-    // places ONLY the single block under your feet, only when it is empty. No extras.
-    static void placeUnderFeet(Minecraft mc, LocalPlayer p) {
+    // ~35 CPS right-click placing: under your feet, then under where you are about to be
+    static void place(Minecraft mc, LocalPlayer p, int max) {
         if (!(p.getMainHandItem().getItem() instanceof BlockItem)) return;
-        BlockPos target = p.blockPosition().below();
-        if (!mc.level.getBlockState(target).canBeReplaced()) return;
+        clickBank += CPS / 20.0;
+        int clicks = Math.min((int) clickBank, max); clickBank -= (int) clickBank;
+        if (clicks <= 0) return;
+        Vec3 v = p.getDeltaMovement();
+        BlockPos[] targets = {
+            p.blockPosition().below(),
+            BlockPos.containing(p.getX() + v.x * 2, p.getY() - 1, p.getZ() + v.z * 2)
+        };
+        int placed = 0;
+        for (BlockPos t : targets) {
+            if (placed >= clicks) break;
+            BlockHitResult hit = hitFor(mc, t);
+            if (hit != null) { mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, hit); placed++; }
+        }
+    }
+
+    static boolean open(Minecraft mc, BlockPos pos) { return mc.level.getBlockState(pos).canBeReplaced(); }
+
+    static BlockHitResult hitFor(Minecraft mc, BlockPos target) {
+        if (!open(mc, target)) return null;
         Direction[] order = { Direction.DOWN, Direction.NORTH, Direction.SOUTH, Direction.EAST, Direction.WEST };
         for (Direction d : order) {
             BlockPos n = target.relative(d);
-            if (!mc.level.getBlockState(n).canBeReplaced()) {
+            if (!open(mc, n)) {
                 Direction face = d.getOpposite();
                 Vec3 loc = new Vec3(n.getX() + 0.5 + face.getStepX() * 0.5,
                                     n.getY() + 0.5 + face.getStepY() * 0.5,
                                     n.getZ() + 0.5 + face.getStepZ() * 0.5);
-                mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, new BlockHitResult(loc, face, n, false));
-                return;
+                return new BlockHitResult(loc, face, n, false);
             }
         }
+        return null;
     }
 }
