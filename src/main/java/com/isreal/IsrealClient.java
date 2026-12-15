@@ -20,11 +20,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v1.5";
+    public static final String VERSION = "v1.6";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double LAYER_EVERY = 6.0;           // god bridge: rise one layer every 6 blocks
     public static final int RISE_HOPS = 4;                  // telly: rise one layer every 4 hops
+    public static final int TURN_AT = 5;                    // telly: turn around this many ticks into the jump
     public static KeyMapping menuKey, tellyKey, godKey;
 
     // unused leftovers so the old mixin files still compile; they never trigger
@@ -37,7 +38,7 @@ public class IsrealClient implements ClientModInitializer {
 
     // layer rising state (shared)
     static boolean riseWanted, wasGround = true;
-    static int hops;
+    static int hops, airTicks;
     static Vec3 lastLayer = Vec3.ZERO;
     static BlockPos stepCell = null;
 
@@ -74,8 +75,12 @@ public class IsrealClient implements ClientModInitializer {
 
         Direction d = Direction.fromYRot(baseYaw);
         boolean onG = p.onGround();
-        if (stepCell != null && !open(mc, stepCell)) {          // the step block is down: we are one layer higher
-            lineY++; riseWanted = false; hops = 0; lastLayer = p.position(); stepCell = null;
+        if (onG) {                                              // always know which layer you are really on
+            int ly = Mth.floor(p.getY() - 1.0E-3) - 1;
+            if (Math.abs(ly - lineY) <= 2) lineY = ly;
+        }
+        if (stepCell != null && !open(mc, stepCell)) {          // the step block is down
+            riseWanted = false; hops = 0; lastLayer = p.position(); stepCell = null;
         }
         if (wasGround && !onG) hops++;                          // took off
         if (!wasGround && onG && riseWanted) {                  // landed without rising: try again later
@@ -95,7 +100,7 @@ public class IsrealClient implements ClientModInitializer {
         lineY = p.blockPosition().below().getY();
         laneX = p.blockPosition().getX(); laneZ = p.blockPosition().getZ();
         lastLayer = p.position(); clickBank = 0;
-        riseWanted = false; hops = 0; stepCell = null; wasGround = p.onGround();
+        riseWanted = false; hops = 0; airTicks = 0; stepCell = null; wasGround = p.onGround();
     }
 
     static void release(Minecraft mc) {
@@ -124,13 +129,6 @@ public class IsrealClient implements ClientModInitializer {
     static BlockPos standingPos(LocalPlayer p, Direction d) {
         return d.getStepX() != 0 ? new BlockPos(Mth.floor(p.getX()), lineY, laneZ)
                                  : new BlockPos(laneX, lineY, Mth.floor(p.getZ()));
-    }
-
-    // 0..1 progress across the current cell in the direction of travel
-    static double along(LocalPlayer p, Direction d) {
-        double fx = p.getX() - Math.floor(p.getX()), fz = p.getZ() - Math.floor(p.getZ());
-        if (d.getStepX() != 0) return d.getStepX() > 0 ? fx : 1 - fx;
-        return d.getStepZ() > 0 ? fz : 1 - fz;
     }
 
     // ================= RIGHT CLICK (right button ONLY) =================
@@ -179,32 +177,39 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     // ================= TELLY =================
-    // ground: face forward, sprint-jump. air: turn back to the edge, right-click the face. Every RISE_HOPS hops
-    // it also puts a block on top of the bridge where you will land, so you land one layer higher.
+    // ground: face forward, hold W, jump.
+    // first part of the jump: keep facing forward with W held, fly as far as possible.
+    // then: turn around, let go of W, right-click blocks from the last block all the way to under you.
+    // landing: turn forward again, hold W, jump, repeat. Every RISE_HOPS hops the rise puts a step under your landing.
     static void telly(Minecraft mc, LocalPlayer p, Direction d) {
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false); mc.options.keyUse.setDown(false);
         mc.options.keySprint.setDown(true);
-        mc.options.keyJump.setDown(true);
         if (!riseWanted && hops >= RISE_HOPS) riseWanted = true;
 
         if (p.onGround()) {
+            airTicks = 0;
             turn(p, baseYaw, 30, 90);
             boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - baseYaw)) < 4;
             mc.options.keyUp.setDown(lined); mc.options.keyDown.setDown(false);
+            mc.options.keyJump.setDown(lined);
             return;
         }
-        mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);        // coast in the air
-        if (riseWanted && !needSide(mc, p, d) && tryStep(mc, p, d)) return;
-        boolean overGap = open(mc, standingPos(p, d));
-        boolean descending = p.getDeltaMovement().y < -0.15;
-        if (descending && !overGap) turn(p, baseYaw, 40, 90);
-        else bridge(mc, p, d, 90);
+        airTicks++;
+        mc.options.keyJump.setDown(false);
+        if (airTicks <= TURN_AT) {                              // out phase: face forward, keep W, go as far as you can
+            turn(p, baseYaw, 30, 90);
+            mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
+            return;
+        }
+        mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);        // back phase: coast, turned around
+        if (riseWanted && !needSide(mc, p, d) && tryStep(mc, p, d, 0.0)) return;
+        bridge(mc, p, d, 90);
     }
 
     // ================= GOD BRIDGE =================
-    // walk backward, aim at the edge, right-click. Every LAYER_EVERY blocks: jump while walking (no stop), put a
-    // block on top of the bridge where you will land, land one layer higher and carry on.
+    // walk backward (S is NEVER released), aim at the edge, right-click. Every LAYER_EVERY blocks: jump while still
+    // holding S, put a step under your landing, land one layer higher and carry on.
     static void god(Minecraft mc, LocalPlayer p, Direction d) {
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false); mc.options.keyUp.setDown(false);
@@ -213,16 +218,11 @@ public class IsrealClient implements ClientModInitializer {
         boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - (baseYaw + 180))) < 4;
         if (!riseWanted && p.position().distanceTo(lastLayer) >= LAYER_EVERY) riseWanted = true;
 
-        boolean jump = false;
-        if (onG) {
-            mc.options.keyDown.setDown(lined);
-            if (lined && ((riseWanted && along(p, d) < 0.3) || stepAhead(mc, p, d))) jump = true;
-        } else {
-            mc.options.keyDown.setDown(false);                // coast in the air: predictable landing
-        }
+        mc.options.keyDown.setDown(lined);                      // S stays held, on the ground AND in the air
+        boolean jump = onG && lined && (riseWanted || stepAhead(mc, p, d));
         mc.options.keyJump.setDown(jump);
 
-        if (!onG && riseWanted && !needSide(mc, p, d) && tryStep(mc, p, d)) return;
+        if (!onG && riseWanted && !needSide(mc, p, d) && tryStep(mc, p, d, lined ? 0.0196 : 0.0)) return;
         bridge(mc, p, d, 90);
     }
 
@@ -236,11 +236,12 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     // ================= LAYER STEP =================
-    // where will you come down? (inertia only, same maths as the game)
-    static double[] predictLanding(LocalPlayer p, double standY) {
+    // where will you come down? (the game's own air physics, plus the push from a held movement key)
+    static double[] predictLanding(LocalPlayer p, double standY, Direction d, double accel) {
         Vec3 m = p.getDeltaMovement();
         double x = p.getX(), y = p.getY(), z = p.getZ(), mx = m.x, my = m.y, mz = m.z;
         for (int i = 0; i < 30; i++) {
+            mx += d.getStepX() * accel; mz += d.getStepZ() * accel;
             x += mx; y += my; z += mz;
             if (my < 0 && y <= standY + 1e-3) return new double[] { x, z };
             mx *= 0.91; mz *= 0.91; my = (my - 0.08) * 0.98;
@@ -248,16 +249,19 @@ public class IsrealClient implements ClientModInitializer {
         return null;
     }
 
-    // aim at the TOP face of the bridge block under your landing spot and right-click it,
-    // so the block goes on top of it and you land one layer higher
-    static boolean tryStep(Minecraft mc, LocalPlayer p, Direction d) {
+    // Put a block on TOP of the bridge block under you, at the moment you are still above it and about to come down
+    // on it, so you land one layer higher. Right-click on the top face.
+    static boolean tryStep(Minecraft mc, LocalPlayer p, Direction d, double accel) {
         if (!hasBlocks(p)) return false;
-        double[] land = predictLanding(p, lineY + 2.0);
-        if (land == null) return false;
-        BlockPos base = d.getStepX() != 0 ? new BlockPos(Mth.floor(land[0]), lineY, laneZ)
-                                          : new BlockPos(laneX, lineY, Mth.floor(land[1]));
+        if (p.getY() <= lineY + 2.0 + 0.02) return false;         // already too low to place under yourself
+        BlockPos base = standingPos(p, d);                        // the bridge block under you right now
+        if (open(mc, base)) return false;
         BlockPos step = base.above();
-        if (open(mc, base) || !open(mc, step)) return false;      // bridge block not there yet / step already there
+        if (!open(mc, step)) return false;
+        double[] land = predictLanding(p, lineY + 2.0, d, accel);
+        if (land == null) return false;
+        double off = (land[0] - (base.getX() + 0.5)) * d.getStepX() + (land[1] - (base.getZ() + 0.5)) * d.getStepZ();
+        if (off > 0.7 || off < -0.7) return false;                // you would not come down on it yet
         stepCell = step;
 
         Vec3 eye = p.getEyePosition();
@@ -290,7 +294,7 @@ public class IsrealClient implements ClientModInitializer {
     // ================= SIDE-FACE BRIDGING =================
     static BlockPos sideSupport(Minecraft mc, LocalPlayer p, Direction d) {
         BlockPos cell = standingPos(p, d);
-        for (int k = 0; k <= 4; k++) {                          // last solid block behind or under you
+        for (int k = 0; k <= 6; k++) {                          // last solid block behind or under you
             BlockPos s = cell.relative(d.getOpposite(), k);
             if (!open(mc, s)) return s;
         }
