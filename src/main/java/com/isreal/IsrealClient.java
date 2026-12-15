@@ -17,7 +17,7 @@ import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v0.9";
+    public static final String VERSION = "v1.0";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double GOD_JUMP_EVERY = 6.0;
@@ -55,8 +55,6 @@ public class IsrealClient implements ClientModInitializer {
             if (godKey.consumeClick()) toggle(mc, p, Mode.GOD);
         }
 
-        if (mode != Mode.OFF && p.getY() < lineY - 0.5) { mode = Mode.OFF; release(mc); }   // fell: shut off
-
         switch (mode) {
             case TELLY -> telly(mc, p);
             case GOD -> god(mc, p);
@@ -65,7 +63,7 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     static void toggle(Minecraft mc, LocalPlayer p, Mode m) {
-        if (mode == m) { mode = Mode.OFF; stopMoving(mc, p); return; }   // stop: halt, place nothing extra
+        if (mode == m) { mode = Mode.OFF; release(mc); return; }          // stop: just let go of the keys
         mode = m;
         baseYaw = Math.round(p.getYRot() / 90.0f) * 90.0f;               // snap to the nearest 90
         look(p, baseYaw, 30);
@@ -82,28 +80,16 @@ public class IsrealClient implements ClientModInitializer {
         mc.options.keySprint.setDown(false);
     }
 
-    static void stopMoving(Minecraft mc, LocalPlayer p) {
-        release(mc);
-        Vec3 v = p.getDeltaMovement();
-        p.setDeltaMovement(0, v.y, 0);
-    }
-
-    // set rotation instantly so the crosshair is exactly where we aim
     static void look(LocalPlayer p, float yaw, float pitch) {
         p.setYRot(yaw); p.setXRot(pitch);
         p.yRotO = yaw; p.xRotO = pitch;
     }
 
-    // straight line: keep forward speed, remove sideways drift, ease back to the middle of the lane
-    static void hold(LocalPlayer p, Direction d) {
-        Vec3 v = p.getDeltaMovement();
-        double along = v.x * d.getStepX() + v.z * d.getStepZ();
-        double lat = d.getStepX() != 0
-            ? Mth.clamp((laneZ + 0.5 - p.getZ()) * 0.3, -0.08, 0.08)
-            : Mth.clamp((laneX + 0.5 - p.getX()) * 0.3, -0.08, 0.08);
-        double vx = d.getStepX() * along + (d.getStepX() == 0 ? lat : 0);
-        double vz = d.getStepZ() * along + (d.getStepZ() == 0 ? lat : 0);
-        p.setDeltaMovement(vx, v.y, vz);
+    // turn toward an angle at a limited speed (no instant snap)
+    static void turn(LocalPlayer p, float yaw, float pitch, float maxStep) {
+        float dy = Mth.wrapDegrees(yaw - p.getYRot());
+        float dp = pitch - p.getXRot();
+        look(p, p.getYRot() + Mth.clamp(dy, -maxStep, maxStep), p.getXRot() + Mth.clamp(dp, -maxStep, maxStep));
     }
 
     static boolean hasBlocks(LocalPlayer p) { return p.getMainHandItem().getItem() instanceof BlockItem; }
@@ -131,77 +117,90 @@ public class IsrealClient implements ClientModInitializer {
         } catch (Throwable ignored) { }
     }
 
-    // ================= BRIDGING =================
-    // TELLY: sprint-jump straight. Your body turns back to the edge, aims at the side face of the last
-    // block and right-clicks it. Facing forward again whenever there is nothing to place.
+    // ================= TELLY =================
+    // ground: face forward, sprint-jump. air: turn back to the edge and click the face when your centre is over a gap.
+    // on the way down, turn forward again (unless a block still has to go down).
     static void telly(Minecraft mc, LocalPlayer p) {
         Direction d = Direction.fromYRot(baseYaw);
-        hold(p, d);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false);
-        if (!hasBlocks(p)) { stopMoving(mc, p); return; }
         mc.options.keySprint.setDown(true);
         mc.options.keyJump.setDown(true);
-        boolean placed = bridge(mc, p, d);
-        if (placed) {
-            mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);   // facing back, momentum carries you
-        } else {
-            look(p, baseYaw, p.onGround() ? 30 : 45);
-            mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
+        if (p.onGround()) {
+            turn(p, baseYaw, 30, 90);
+            boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - baseYaw)) < 4;   // only walk once facing the line
+            mc.options.keyUp.setDown(lined); mc.options.keyDown.setDown(false);
+            return;
         }
+        mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);        // momentum carries you straight
+        boolean overGap = open(mc, standingPos(p, d));
+        boolean descending = p.getDeltaMovement().y < -0.15;
+        if (descending && !overGap) turn(p, baseYaw, 40, 90);
+        else bridge(mc, p, d, 90);
     }
 
-    // GOD: walk backward along the line, aim at the edge, right-click the face, jump every 6 blocks
+    // ================= GOD BRIDGE =================
+    // walk backward along the line, aim at the edge, click the face, jump every 6 blocks
     static void god(Minecraft mc, LocalPlayer p) {
         Direction d = Direction.fromYRot(baseYaw);
-        hold(p, d);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false);
-        if (!hasBlocks(p)) { stopMoving(mc, p); return; }
-        mc.options.keyDown.setDown(true); mc.options.keyUp.setDown(false);
-        boolean jump = p.position().distanceTo(lastJump) >= GOD_JUMP_EVERY && p.onGround();
+        mc.options.keyUp.setDown(false);
+        boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - (baseYaw + 180))) < 4;   // only walk once facing back
+        mc.options.keyDown.setDown(lined);
+        boolean jump = lined && p.position().distanceTo(lastJump) >= GOD_JUMP_EVERY && p.onGround();
         if (jump) lastJump = p.position();
         mc.options.keyJump.setDown(jump);
-        if (!bridge(mc, p, d)) look(p, baseYaw + 180, 75);
+        bridge(mc, p, d, 90);
     }
 
-    // A real right-click: aim the crosshair at the SIDE FACE of the last block of the bridge, check nothing is in
-    // the way, click it, swing the arm. Only the one block that continues the line, only once your centre
-    // has crossed the edge. Up to ~35 clicks a second.
-    static boolean bridge(Minecraft mc, LocalPlayer p, Direction d) {
-        clickBank += CPS / 20.0;
-        int clicks = Math.min((int) clickBank, 2); clickBank -= (int) clickBank;
-        boolean any = false;
-        for (int c = 0; c < clicks; c++) {
-            BlockPos cell = standingPos(p, d);
-            BlockPos support = null;
-            for (int k = 0; k <= 4; k++) {                    // last solid block behind or under you
-                BlockPos s = cell.relative(d.getOpposite(), k);
-                if (!open(mc, s)) { support = s; break; }
-            }
-            if (support == null) break;
-            BlockPos target = support.relative(d);            // the one block that continues the line
-            if (!open(mc, target)) break;
-            Vec3 eye = p.getEyePosition();
-            Vec3 sc = Vec3.atCenterOf(support);
-            double beyond = (eye.x - sc.x) * d.getStepX() + (eye.z - sc.z) * d.getStepZ();
-            if (beyond < 0.52) break;                         // not past the edge yet: crosshair could not hit the face
-            Vec3 loc = sc.add(d.getStepX() * 0.5, 0.2, d.getStepZ() * 0.5);
-            double dx = loc.x - eye.x, dy = loc.y - eye.y, dz = loc.z - eye.z;
-            double horiz = Math.sqrt(dx * dx + dz * dz);
-            if (Math.sqrt(horiz * horiz + dy * dy) > 4.4) break;
-            boolean clear = true;                             // line of sight to the face
-            for (int i = 1; i <= 8; i++) {
-                double f = i / 9.0;
-                if (!open(mc, BlockPos.containing(eye.x + dx * f, eye.y + dy * f, eye.z + dz * f))) { clear = false; break; }
-            }
-            if (!clear) break;
-            float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-            float pitch = (float) Math.toDegrees(Math.atan2(-dy, horiz));
-            look(p, yaw, Mth.clamp(pitch, -90f, 90f));        // crosshair sits exactly on the face
-            mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, new BlockHitResult(loc, d, support, false));
-            if (!open(mc, target)) { swingArm(p); any = true; } else break;
+    // ================= REAL RMB =================
+    // Turns toward the side face of the last block of the bridge. A click is only sent when the crosshair,
+    // at your CURRENT angle, really is on that face. The click uses the real point the crosshair is on.
+    static void bridge(Minecraft mc, LocalPlayer p, Direction d, float maxStep) {
+        BlockPos cell = standingPos(p, d);
+        BlockPos support = null;
+        for (int k = 0; k <= 4; k++) {                          // last solid block behind or under you
+            BlockPos s = cell.relative(d.getOpposite(), k);
+            if (!open(mc, s)) { support = s; break; }
         }
-        return any;
+        Vec3 eye = p.getEyePosition();
+        float wantPitch = 70;
+        Vec3 sc = null;
+        if (support != null) {
+            sc = Vec3.atCenterOf(support);
+            double over = (eye.x - sc.x) * d.getStepX() + (eye.z - sc.z) * d.getStepZ() - 0.5;   // how far past the face your eye is
+            double dy = (sc.y + 0.15) - eye.y;
+            wantPitch = (float) Mth.clamp(Math.toDegrees(Math.atan2(-dy, Math.max(over, 0.015))), 20.0, 89.5);
+        }
+        turn(p, baseYaw + 180, wantPitch, maxStep);
+        if (support == null || sc == null || !hasBlocks(p)) return;
+        BlockPos target = support.relative(d);
+        if (!open(mc, target)) return;
+
+        // where is the crosshair really pointing, right now?
+        eye = p.getEyePosition();
+        double yawR = Math.toRadians(p.getYRot()), pitR = Math.toRadians(p.getXRot());
+        double lx = -Math.sin(yawR) * Math.cos(pitR), ly = -Math.sin(pitR), lz = Math.cos(yawR) * Math.cos(pitR);
+        double plane, eyeC, dirC;
+        if (d.getStepX() != 0) { plane = sc.x + d.getStepX() * 0.5; eyeC = eye.x; dirC = lx; }
+        else { plane = sc.z + d.getStepZ() * 0.5; eyeC = eye.z; dirC = lz; }
+        if ((eyeC - plane) * (d.getStepX() + d.getStepZ()) <= 0) return;          // eye is not on the open side of the face
+        if (Math.abs(dirC) < 1e-6) return;
+        double t = (plane - eyeC) / dirC;
+        if (t <= 0 || t > 4.5) return;
+        Vec3 hit = new Vec3(eye.x + lx * t, eye.y + ly * t, eye.z + lz * t);
+        double lat = d.getStepX() != 0 ? Math.abs(hit.z - sc.z) : Math.abs(hit.x - sc.x);
+        if (lat > 0.48 || hit.y < sc.y - 0.48 || hit.y > sc.y + 0.48) return;     // crosshair is not on the side face
+        for (int i = 1; i <= 8; i++) {                                              // nothing in the way
+            double f = t * i / 9.0;
+            if (!open(mc, BlockPos.containing(eye.x + lx * f, eye.y + ly * f, eye.z + lz * f))) return;
+        }
+
+        clickBank = Math.min(clickBank + CPS / 20.0, 2.0);                          // up to ~35 clicks per second
+        if (clickBank < 1.0) return;
+        clickBank -= 1.0;
+        mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, new BlockHitResult(hit, d, support, false));
+        if (!open(mc, target)) swingArm(p);
     }
 }
