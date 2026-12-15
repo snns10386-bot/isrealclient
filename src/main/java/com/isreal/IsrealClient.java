@@ -21,7 +21,7 @@ import net.minecraft.world.phys.Vec3;
 import java.util.UUID;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v0.5";
+    public static final String VERSION = "v0.6";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double GOD_JUMP_EVERY = 6.0;
@@ -37,13 +37,15 @@ public class IsrealClient implements ClientModInitializer {
 
     // freecam
     static RemotePlayer cam;
-    static boolean camOn, fly;
-    static Vec3 camPos = Vec3.ZERO;
-    static float bodyYaw, bodyPitch;
+    static LocalPlayer camOwner;
+    static boolean camOn;
+    static Vec3 camPos = Vec3.ZERO, camVel = Vec3.ZERO;
+    static float tYaw, tPitch;          // where the mouse wants the camera to look
+    static float bodyYaw, bodyPitch;    // your body's rotation, frozen while freecam is on
 
     public static String status() {
         String s = switch (mode) { case TELLY -> "TELLY ACTIVE"; case GOD -> "GOD BRIDGE ACTIVE"; default -> "IDLE"; };
-        if (camOn) s += fly ? " + FREECAM" : " + FREELOOK";
+        if (camOn) s += " + FREECAM";
         return VERSION + " | " + s;
     }
 
@@ -53,71 +55,82 @@ public class IsrealClient implements ClientModInitializer {
         tellyKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.telly", InputConstants.KEY_R, cat));
         godKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.god", InputConstants.KEY_G, cat));
         freecamKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.isreal.freecam", InputConstants.KEY_H, cat));
+        ClientTickEvents.START_CLIENT_TICK.register(IsrealClient::startTick);
         ClientTickEvents.END_CLIENT_TICK.register(IsrealClient::tick);
     }
 
     // ---------------- camera ----------------
-    static void startCam(Minecraft mc, LocalPlayer p, boolean flyMode) {
-        if (!camOn) {
-            cam = new RemotePlayer(mc.level, new GameProfile(UUID.randomUUID(), "Freecam"));
-            cam.noPhysics = true;
-            camYaw = p.getYRot(); camPitch = p.getXRot();
-            camPos = p.position();
-            cam.setPos(camPos.x, camPos.y, camPos.z);
-            cam.setYRot(camYaw); cam.setXRot(camPitch);
-            cam.setOldPosAndRot();
-            mc.setCameraEntity(cam);
-            bodyYaw = p.getYRot(); bodyPitch = p.getXRot();
-            camOn = true;
-        }
-        fly = flyMode;
+    static void resetCam() { camOn = false; cam = null; camOwner = null; camVel = Vec3.ZERO; }
+
+    static void startCam(Minecraft mc, LocalPlayer p) {
+        if (camOn) return;
+        cam = new RemotePlayer(mc.level, new GameProfile(UUID.randomUUID(), "Freecam"));
+        cam.noPhysics = true;
+        camOwner = p;
+        camYaw = tYaw = p.getYRot(); camPitch = tPitch = p.getXRot();
+        bodyYaw = p.getYRot(); bodyPitch = p.getXRot();
+        camPos = p.position(); camVel = Vec3.ZERO;
+        cam.setPos(camPos.x, camPos.y, camPos.z);
+        cam.setYRot(camYaw); cam.setXRot(camPitch);
+        cam.setOldPosAndRot();
+        mc.setCameraEntity(cam);
+        camOn = true;
     }
 
     static void stopCam(Minecraft mc, LocalPlayer p) {
         if (!camOn) return;
         mc.setCameraEntity(p);
-        camOn = false; fly = false; cam = null;
-        if (mode == Mode.OFF) { p.setYRot(camYaw); p.setXRot(camPitch); }   // you look where the camera was looking
+        p.setYRot(tYaw); p.setXRot(tPitch);          // you look where the camera was looking
+        resetCam();
     }
 
-    static boolean keyHeld(Minecraft mc, int key) { return InputConstants.isKeyDown(key); }
+    static boolean keyHeld(int key) { return InputConstants.isKeyDown(key); }
 
-    static void moveCam(Minecraft mc) {
+    // START of every tick: runs BEFORE the game sends your body's rotation to the server.
+    // Takes the mouse movement for the camera and puts your body back, so it never twitches.
+    static void startTick(Minecraft mc) {
+        LocalPlayer p = mc.player;
+        if (p == null || mc.level == null) { if (camOn) resetCam(); return; }
+        if (!camOn) return;
+        if (cam == null || camOwner != p || cam.level() != mc.level) { resetCam(); return; }
+        if (mc.getCameraEntity() != cam) mc.setCameraEntity(cam);
+        tYaw += Mth.wrapDegrees(p.getYRot() - bodyYaw);
+        tPitch = Mth.clamp(tPitch + (p.getXRot() - bodyPitch), -90f, 90f);
+        p.setYRot(bodyYaw); p.setXRot(bodyPitch);
+        release(mc);                                  // body stays completely still
+        Vec3 v = p.getDeltaMovement();
+        p.setDeltaMovement(0, v.y, 0);
+    }
+
+    static void moveCam(boolean allowKeys) {
         double f = 0, s = 0, y = 0;
-        if (keyHeld(mc, InputConstants.KEY_W)) f += 1;
-        if (keyHeld(mc, InputConstants.KEY_S)) f -= 1;
-        if (keyHeld(mc, InputConstants.KEY_D)) s += 1;
-        if (keyHeld(mc, InputConstants.KEY_A)) s -= 1;
-        if (keyHeld(mc, InputConstants.KEY_SPACE)) y += 1;
-        if (keyHeld(mc, InputConstants.KEY_LSHIFT)) y -= 1;
+        if (allowKeys) {
+            if (keyHeld(InputConstants.KEY_W)) f += 1;
+            if (keyHeld(InputConstants.KEY_S)) f -= 1;
+            if (keyHeld(InputConstants.KEY_D)) s += 1;
+            if (keyHeld(InputConstants.KEY_A)) s -= 1;
+            if (keyHeld(InputConstants.KEY_SPACE)) y += 1;
+            if (keyHeld(InputConstants.KEY_LSHIFT)) y -= 1;
+        }
         double r = Math.toRadians(camYaw), speed = 0.6;
         double fx = -Math.sin(r), fz = Math.cos(r), rx = -Math.cos(r), rz = -Math.sin(r);
-        camPos = camPos.add((fx * f + rx * s) * speed, y * speed, (fz * f + rz * s) * speed);
+        Vec3 target = new Vec3((fx * f + rx * s) * speed, y * speed, (fz * f + rz * s) * speed);
+        camVel = camVel.add(target.subtract(camVel).scale(0.4));     // eases in and out
+        camPos = camPos.add(camVel);
     }
 
     // ---------------- main tick ----------------
     static void tick(Minecraft mc) {
         LocalPlayer p = mc.player;
-        if (p == null || mc.level == null) { mode = Mode.OFF; camOn = false; fly = false; cam = null; return; }
-        if (camOn && (cam == null || cam.level() != mc.level)) { camOn = false; fly = false; cam = null; }
-
-        // mouse movement goes to the camera, not the body
-        if (camOn) {
-            camYaw += Mth.wrapDegrees(p.getYRot() - bodyYaw);
-            camPitch = Mth.clamp(camPitch + (p.getXRot() - bodyPitch), -90f, 90f);
-            p.setYRot(bodyYaw); p.setXRot(bodyPitch);
-        }
+        if (p == null || mc.level == null) { mode = Mode.OFF; resetCam(); return; }
 
         boolean noScreen = mc.gui.screen() == null;
         if (noScreen) {
             if (menuKey.consumeClick()) mc.setScreenAndShow(new ModMenuScreen());
             if (tellyKey.consumeClick()) toggle(mc, p, Mode.TELLY);
             if (godKey.consumeClick()) toggle(mc, p, Mode.GOD);
-            if (freecamKey.consumeClick()) {
-                if (!camOn) startCam(mc, p, true);
-                else if (!fly) fly = true;                 // detach the camera from your body
-                else if (mode != Mode.OFF) fly = false;    // back onto your body, bridge keeps going
-                else stopCam(mc, p);
+            if (freecamKey.consumeClick() && mode == Mode.OFF) {      // no freecam while bridging
+                if (camOn) stopCam(mc, p); else startCam(mc, p);
             }
         }
 
@@ -128,16 +141,13 @@ public class IsrealClient implements ClientModInitializer {
         }
 
         if (camOn) {
-            if (fly) { if (noScreen) moveCam(mc); } else camPos = p.position();
+            moveCam(noScreen);
+            camYaw += Mth.wrapDegrees(tYaw - camYaw) * 0.7f;          // light smoothing
+            camPitch += (tPitch - camPitch) * 0.7f;
             cam.setOldPosAndRot();
             cam.setPos(camPos.x, camPos.y, camPos.z);
             cam.setYRot(camYaw); cam.setXRot(camPitch);
             bodyYaw = p.getYRot(); bodyPitch = p.getXRot();
-            if (fly && mode == Mode.OFF) {                  // body stays completely still
-                release(mc);
-                Vec3 v = p.getDeltaMovement();
-                p.setDeltaMovement(0, v.y, 0);
-            }
         }
     }
 
@@ -146,14 +156,13 @@ public class IsrealClient implements ClientModInitializer {
             mode = Mode.OFF; release(mc);
             Vec3 v = p.getDeltaMovement();
             p.setDeltaMovement(0, v.y, 0);
-            if (camOn && !fly) stopCam(mc, p);
             return;
         }
+        if (camOn) stopCam(mc, p);             // freecam off before bridging, normal camera
         mode = m;
         baseYaw = Math.round(p.getYRot() / 90.0f) * 90.0f;     // straight along the nearest 90
         lineY = p.blockPosition().below().getY();
         lastJump = p.position();
-        if (!camOn) startCam(mc, p, false);                    // look around freely while it bridges
         p.setYRot(baseYaw);
     }
 
@@ -205,7 +214,6 @@ public class IsrealClient implements ClientModInitializer {
 
     static boolean open(Minecraft mc, BlockPos pos) { return mc.level.getBlockState(pos).canBeReplaced(); }
 
-    // how far (0..1) you are across your current block, in the direction of travel
     static double along(LocalPlayer p, Direction d) {
         double fx = p.getX() - Math.floor(p.getX()), fz = p.getZ() - Math.floor(p.getZ());
         if (d.getStepX() != 0) return d.getStepX() > 0 ? fx : 1 - fx;
@@ -237,7 +245,6 @@ public class IsrealClient implements ClientModInitializer {
         return any;
     }
 
-    // body angle: yaw straight back along the bridge, pitch worked out from your eye to the edge
     static void aim(LocalPlayer p, BlockPos support, Direction d) {
         Vec3 face = Vec3.atCenterOf(support).add(d.getStepX() * 0.5, 0.25, d.getStepZ() * 0.5);
         Vec3 eye = p.getEyePosition();
