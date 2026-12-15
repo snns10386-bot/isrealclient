@@ -11,13 +11,11 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.resources.Identifier;
 import net.minecraft.util.Mth;
-import net.minecraft.world.InteractionHand;
 import net.minecraft.world.item.BlockItem;
-import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.Vec3;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v1.0";
+    public static final String VERSION = "v1.1";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double GOD_JUMP_EVERY = 6.0;
@@ -77,7 +75,7 @@ public class IsrealClient implements ClientModInitializer {
         mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyJump.setDown(false); mc.options.keyShift.setDown(false);
-        mc.options.keySprint.setDown(false);
+        mc.options.keySprint.setDown(false); mc.options.keyUse.setDown(false);
     }
 
     static void look(LocalPlayer p, float yaw, float pitch) {
@@ -101,29 +99,39 @@ public class IsrealClient implements ClientModInitializer {
                                  : new BlockPos(laneX, lineY, Mth.floor(p.getZ()));
     }
 
-    // arm swing. The swing method changed in 26.3, so it is looked up at runtime (cannot break the build).
-    static void swingArm(LocalPlayer p) {
+    // One real right-click, exactly like pressing your mouse button. The game places the block at whatever the
+    // crosshair is on and swings the arm. The click function is looked up at runtime (26.3 names unchecked).
+    static boolean rmbClick(Minecraft mc) {
         try {
-            for (java.lang.reflect.Method m : p.getClass().getMethods()) {
-                if (!m.getName().equals("swing")) continue;
-                Class<?>[] t = m.getParameterTypes();
-                if (t.length == 1 && t[0] == InteractionHand.class) { m.invoke(p, InteractionHand.MAIN_HAND); return; }
-                if (t.length == 3 && t[0] == InteractionHand.class && t[2] == boolean.class) {
-                    Object anim = t[1].getField("DEFAULT").get(null);
-                    m.invoke(p, InteractionHand.MAIN_HAND, anim, false);
-                    return;
+            Object key = null;
+            for (java.lang.reflect.Field f : KeyMapping.class.getDeclaredFields()) {
+                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+                if (!f.getType().getSimpleName().equals("Key")) continue;
+                if (f.getName().toLowerCase().contains("default")) continue;
+                f.setAccessible(true);
+                key = f.get(mc.options.keyUse);
+                break;
+            }
+            if (key == null) return false;
+            for (java.lang.reflect.Method m : KeyMapping.class.getDeclaredMethods()) {
+                if (m.getName().equals("click") && java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1) {
+                    m.setAccessible(true);
+                    m.invoke(null, key);
+                    return true;
                 }
             }
         } catch (Throwable ignored) { }
+        return false;
     }
 
     // ================= TELLY =================
-    // ground: face forward, sprint-jump. air: turn back to the edge and click the face when your centre is over a gap.
+    // ground: face forward, sprint-jump. air: turn back to the edge and click when your centre is over a gap.
     // on the way down, turn forward again (unless a block still has to go down).
     static void telly(Minecraft mc, LocalPlayer p) {
         Direction d = Direction.fromYRot(baseYaw);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false);
+        mc.options.keyUse.setDown(false);
         mc.options.keySprint.setDown(true);
         mc.options.keyJump.setDown(true);
         if (p.onGround()) {
@@ -140,11 +148,12 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     // ================= GOD BRIDGE =================
-    // walk backward along the line, aim at the edge, click the face, jump every 6 blocks
+    // walk backward along the line, aim at the edge, right-click, jump every 6 blocks
     static void god(Minecraft mc, LocalPlayer p) {
         Direction d = Direction.fromYRot(baseYaw);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false);
+        mc.options.keyUse.setDown(false);
         mc.options.keyUp.setDown(false);
         boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - (baseYaw + 180))) < 4;   // only walk once facing back
         mc.options.keyDown.setDown(lined);
@@ -154,9 +163,9 @@ public class IsrealClient implements ClientModInitializer {
         bridge(mc, p, d, 90);
     }
 
-    // ================= REAL RMB =================
-    // Turns toward the side face of the last block of the bridge. A click is only sent when the crosshair,
-    // at your CURRENT angle, really is on that face. The click uses the real point the crosshair is on.
+    // ================= AIM + REAL RMB =================
+    // Turns toward the side face of the last block of the bridge. When the crosshair, at your current angle,
+    // really is on that face, it presses right mouse button. The game does the placing.
     static void bridge(Minecraft mc, LocalPlayer p, Direction d, float maxStep) {
         BlockPos cell = standingPos(p, d);
         BlockPos support = null;
@@ -170,7 +179,7 @@ public class IsrealClient implements ClientModInitializer {
         if (support != null) {
             sc = Vec3.atCenterOf(support);
             double over = (eye.x - sc.x) * d.getStepX() + (eye.z - sc.z) * d.getStepZ() - 0.5;   // how far past the face your eye is
-            double dy = (sc.y + 0.15) - eye.y;
+            double dy = (sc.y + 0.1) - eye.y;
             wantPitch = (float) Mth.clamp(Math.toDegrees(Math.atan2(-dy, Math.max(over, 0.015))), 20.0, 89.5);
         }
         turn(p, baseYaw + 180, wantPitch, maxStep);
@@ -189,9 +198,9 @@ public class IsrealClient implements ClientModInitializer {
         if (Math.abs(dirC) < 1e-6) return;
         double t = (plane - eyeC) / dirC;
         if (t <= 0 || t > 4.5) return;
-        Vec3 hit = new Vec3(eye.x + lx * t, eye.y + ly * t, eye.z + lz * t);
-        double lat = d.getStepX() != 0 ? Math.abs(hit.z - sc.z) : Math.abs(hit.x - sc.x);
-        if (lat > 0.48 || hit.y < sc.y - 0.48 || hit.y > sc.y + 0.48) return;     // crosshair is not on the side face
+        double hx = eye.x + lx * t, hy = eye.y + ly * t, hz = eye.z + lz * t;
+        double lat = d.getStepX() != 0 ? Math.abs(hz - sc.z) : Math.abs(hx - sc.x);
+        if (lat > 0.4 || hy < sc.y - 0.4 || hy > sc.y + 0.4) return;               // crosshair is not on the side face
         for (int i = 1; i <= 8; i++) {                                              // nothing in the way
             double f = t * i / 9.0;
             if (!open(mc, BlockPos.containing(eye.x + lx * f, eye.y + ly * f, eye.z + lz * f))) return;
@@ -200,7 +209,6 @@ public class IsrealClient implements ClientModInitializer {
         clickBank = Math.min(clickBank + CPS / 20.0, 2.0);                          // up to ~35 clicks per second
         if (clickBank < 1.0) return;
         clickBank -= 1.0;
-        mc.gameMode.useItemOn(p, InteractionHand.MAIN_HAND, new BlockHitResult(hit, d, support, false));
-        if (!open(mc, target)) swingArm(p);
+        if (!rmbClick(mc)) mc.options.keyUse.setDown(true);                         // fallback: hold RMB
     }
 }
