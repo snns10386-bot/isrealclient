@@ -14,11 +14,17 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.phys.Vec3;
 
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
+
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v1.2";
+    public static final String VERSION = "v1.3";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double GOD_JUMP_EVERY = 6.0;
+    public static final int RISE_EVERY = 4;                 // telly climbs one block every 4 hops
     public static KeyMapping menuKey, tellyKey, godKey;
 
     // unused leftovers so the old mixin files still compile; they never trigger
@@ -29,12 +35,17 @@ public class IsrealClient implements ClientModInitializer {
     static Mode mode = Mode.OFF;
     static float baseYaw; static int lineY, laneX, laneZ; static double clickBank; static Vec3 lastJump = Vec3.ZERO;
 
-    // god bridge layer state: 0 walk, 1 stand still, 2 jump, 3 in the air
-    static int gPhase, gTicks; static boolean layerPlaced, layerWanted; static BlockPos pillarCell = BlockPos.ZERO;
+    // layer (stop, jump straight up, place under feet) state, shared by both bridges
+    static boolean layering, layerPlaced, tWasGround = true;
+    static int lPhase, lTicks, hops;
+    static BlockPos pillarCell = BlockPos.ZERO;
+
+    // right-click diagnostics (shown in the U menu status line)
+    static long clicksSent = 0; static String route = "-";
 
     public static String status() {
-        String s = switch (mode) { case TELLY -> "TELLY ACTIVE"; case GOD -> "GOD BRIDGE ACTIVE"; default -> "IDLE"; };
-        return VERSION + " | " + s;
+        String s = switch (mode) { case TELLY -> "TELLY"; case GOD -> "GOD"; default -> "IDLE"; };
+        return VERSION + " | " + s + " | RMB " + clicksSent + " " + route;
     }
 
     @Override public void onInitializeClient() {
@@ -71,7 +82,7 @@ public class IsrealClient implements ClientModInitializer {
         lineY = p.blockPosition().below().getY();
         laneX = p.blockPosition().getX(); laneZ = p.blockPosition().getZ();
         lastJump = p.position();
-        clickBank = 0; gPhase = 0; gTicks = 0; layerPlaced = false; layerWanted = false;
+        clickBank = 0; layering = false; lPhase = 0; hops = 0; tWasGround = true; layerPlaced = false;
     }
 
     static void release(Minecraft mc) {
@@ -101,40 +112,67 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     // ================= REAL RIGHT MOUSE BUTTON =================
-    // Sends a genuine right-button press + release into the game's own mouse input (the same path your
-    // physical mouse uses), so the game places the block and swings the arm, and CPS/keystroke displays see it.
-    // Looked up at runtime so the 26.3 names cannot break the build.
+    // Route 1 (MH): a genuine right-button press + release into the game's own mouse handler, the exact code your
+    //               physical mouse runs. The game then places the block and swings the arm.
+    // Route 2 (GL): the same press through GLFW's registered callback.
+    // Route 3 (KM): the game's click counter for the use key.
+    // Route 4 (HOLD): holds RMB (slow, ~5/s). Names are looked up at runtime so 26.3 renames cannot break the build.
     static boolean rmbClick(Minecraft mc) {
-        try {   // 1) real mouse-button events
+        long win = mc.getWindow().handle();
+        try {
+            Object mh = null;
+            for (Field f : Minecraft.class.getDeclaredFields()) {
+                if (f.getType().getSimpleName().equals("MouseHandler")) { f.setAccessible(true); mh = f.get(mc); break; }
+            }
+            if (mh != null) {
+                for (Method m : mh.getClass().getDeclaredMethods()) {
+                    String n = m.getName().toLowerCase();
+                    if (!(n.contains("button") || n.contains("press"))) continue;
+                    Class<?>[] t = m.getParameterTypes();
+                    if (t.length < 3 || t[0] != long.class) continue;
+                    m.setAccessible(true);
+                    if (t.length == 4 && t[1] == int.class && t[2] == int.class && t[3] == int.class) {
+                        m.invoke(mh, win, 1, 1, 0); m.invoke(mh, win, 1, 0, 0);
+                        route = "MH"; return true;
+                    }
+                    if (t.length == 3 && t[1].isRecord() && t[2] == int.class) {
+                        Object info = null;
+                        for (Constructor<?> c : t[1].getDeclaredConstructors()) {
+                            Class<?>[] ct = c.getParameterTypes();
+                            if (ct.length == 2 && ct[0] == int.class && ct[1] == int.class) { c.setAccessible(true); info = c.newInstance(1, 0); break; }
+                        }
+                        if (info != null) {
+                            m.invoke(mh, win, info, 1); m.invoke(mh, win, info, 0);
+                            route = "MH"; return true;
+                        }
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        try {
             Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW");
             Class<?> cbI = Class.forName("org.lwjgl.glfw.GLFWMouseButtonCallbackI");
-            java.lang.reflect.Method set = glfw.getMethod("glfwSetMouseButtonCallback", long.class, cbI);
-            long win = mc.getWindow().handle();
+            Method set = glfw.getMethod("glfwSetMouseButtonCallback", long.class, cbI);
             Object prev = set.invoke(null, win, (Object) null);
             if (prev != null) {
                 set.invoke(null, win, prev);
-                java.lang.reflect.Method inv = cbI.getMethod("invoke", long.class, int.class, int.class, int.class);
-                inv.invoke(prev, win, 1, 1, 0);     // right button, press
-                inv.invoke(prev, win, 1, 0, 0);     // right button, release
-                return true;
+                Method inv = cbI.getMethod("invoke", long.class, int.class, int.class, int.class);
+                inv.invoke(prev, win, 1, 1, 0); inv.invoke(prev, win, 1, 0, 0);
+                route = "GL"; return true;
             }
         } catch (Throwable ignored) { }
-        try {   // 2) the game's own click counter for the use key
+        try {
             Object key = null;
-            for (java.lang.reflect.Field f : KeyMapping.class.getDeclaredFields()) {
-                if (java.lang.reflect.Modifier.isStatic(f.getModifiers())) continue;
+            for (Field f : KeyMapping.class.getDeclaredFields()) {
+                if (Modifier.isStatic(f.getModifiers())) continue;
                 if (!f.getType().getSimpleName().equals("Key")) continue;
                 if (f.getName().toLowerCase().contains("default")) continue;
-                f.setAccessible(true);
-                key = f.get(mc.options.keyUse);
-                break;
+                f.setAccessible(true); key = f.get(mc.options.keyUse); break;
             }
             if (key != null) {
-                for (java.lang.reflect.Method m : KeyMapping.class.getDeclaredMethods()) {
-                    if (m.getName().equals("click") && java.lang.reflect.Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1) {
-                        m.setAccessible(true);
-                        m.invoke(null, key);
-                        return true;
+                for (Method m : KeyMapping.class.getDeclaredMethods()) {
+                    if (m.getName().equals("click") && Modifier.isStatic(m.getModifiers()) && m.getParameterCount() == 1) {
+                        m.setAccessible(true); m.invoke(null, key); route = "KM"; return true;
                     }
                 }
             }
@@ -149,89 +187,50 @@ public class IsrealClient implements ClientModInitializer {
         if (n <= 0) return;
         clickBank -= n;
         boolean ok = false;
-        for (int i = 0; i < n; i++) ok = rmbClick(mc) || ok;
-        if (!ok) mc.options.keyUse.setDown(true);        // last fallback: hold RMB
+        for (int i = 0; i < n; i++) if (rmbClick(mc)) { clicksSent++; ok = true; }
+        if (!ok) { mc.options.keyUse.setDown(true); route = "HOLD"; }
     }
 
-    // ================= TELLY =================
-    // ground: face forward, sprint-jump. air: turn back to the edge and click when your centre is over a gap.
-    // on the way down, turn forward again (unless a block still has to go down).
-    static void telly(Minecraft mc, LocalPlayer p) {
-        Direction d = Direction.fromYRot(baseYaw);
-        mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
-        mc.options.keyShift.setDown(false);
-        mc.options.keyUse.setDown(false);
-        mc.options.keySprint.setDown(true);
-        mc.options.keyJump.setDown(true);
-        if (p.onGround()) {
-            turn(p, baseYaw, 30, 90);
-            boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - baseYaw)) < 4;
-            mc.options.keyUp.setDown(lined); mc.options.keyDown.setDown(false);
-            return;
-        }
-        mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);        // momentum carries you straight
-        boolean overGap = open(mc, standingPos(p, d));
-        boolean descending = p.getDeltaMovement().y < -0.15;
-        if (descending && !overGap) turn(p, baseYaw, 40, 90);
-        else bridge(mc, p, d, 90);
-    }
+    // ================= LAYER: stop, jump straight up, right-click a block under your feet =================
+    static void startLayer() { layering = true; lPhase = 1; lTicks = 0; layerPlaced = false; }
+    static void endLayer(LocalPlayer p) { layering = false; lPhase = 0; hops = 0; lastJump = p.position(); }
 
-    // ================= GOD BRIDGE =================
-    // walk backward along the line, aim at the edge and right-click.
-    // every 6 blocks: stand still, jump straight up, right-click a block under your feet = next layer, carry on one higher.
-    static void god(Minecraft mc, LocalPlayer p) {
-        Direction d = Direction.fromYRot(baseYaw);
-        mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
-        mc.options.keyShift.setDown(false);
-        mc.options.keyUp.setDown(false);
-        mc.options.keyUse.setDown(false);
-        boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - (baseYaw + 180))) < 4;
+    static void layerTick(Minecraft mc, LocalPlayer p, Direction d) {
+        mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);
+        mc.options.keySprint.setDown(false); mc.options.keyJump.setDown(false);
         Vec3 v = p.getDeltaMovement();
-        double hspeed = Math.hypot(v.x, v.z);
-
-        switch (gPhase) {
-            case 0 -> {                                                   // walking
-                mc.options.keyDown.setDown(lined); mc.options.keyJump.setDown(false);
-                if (lined && p.onGround() && p.position().distanceTo(lastJump) >= GOD_JUMP_EVERY) gPhase = 1;
+        double hs = Math.hypot(v.x, v.z);
+        lTicks++;
+        if (lTicks > 80) { endLayer(p); return; }
+        switch (lPhase) {
+            case 1 -> {                                           // stand still, looking down
+                turn(p, baseYaw + 180, 80, 90);
+                if (p.onGround() && hs < 0.03) lPhase = 2;
             }
-            case 1 -> {                                                   // let go of S, wait until standing still
-                mc.options.keyDown.setDown(false); mc.options.keyJump.setDown(false);
-                if (p.onGround() && hspeed < 0.03) gPhase = 2;
-            }
-            case 2 -> {                                                   // jump straight up
-                mc.options.keyDown.setDown(false); mc.options.keyJump.setDown(true);
+            case 2 -> {                                           // jump straight up
                 pillarCell = standingPos(p, d);
-                layerWanted = !open(mc, pillarCell) && open(mc, pillarCell.above());
-                layerPlaced = false;
-                gPhase = 3; gTicks = 0;
+                if (open(mc, pillarCell) || !open(mc, pillarCell.above()) || !hasBlocks(p)) { endLayer(p); return; }
+                mc.options.keyJump.setDown(true);
+                lPhase = 3; lTicks = 0;
             }
-            default -> {                                                  // in the air
-                mc.options.keyDown.setDown(false); mc.options.keyJump.setDown(false);
-                gTicks++;
-                if (gTicks > 4 && p.onGround()) {
-                    gPhase = 0; lastJump = p.position();
-                    if (layerPlaced) { /* now one layer higher */ }
+            default -> {                                          // in the air: aim at the top face, right-click
+                if (!layerPlaced) {
+                    if (!open(mc, pillarCell.above())) { layerPlaced = true; lineY++; }   // block is down: one layer higher
+                    else pillarAim(mc, p);
                 }
+                if (lTicks > 4 && p.onGround()) endLayer(p);
             }
         }
-
-        if (gPhase == 3 && layerWanted && !layerPlaced) {
-            if (!open(mc, pillarCell.above())) { layerPlaced = true; lineY++; }   // block went down: next layer
-            else { pillarAim(mc, p, d); return; }
-        }
-        bridge(mc, p, d, 90);
     }
 
-    // aim at the TOP face of the block under your feet and right-click it, once you are high enough
-    static void pillarAim(Minecraft mc, LocalPlayer p, Direction d) {
-        if (!hasBlocks(p)) return;
+    static void pillarAim(Minecraft mc, LocalPlayer p) {
         Vec3 sc = Vec3.atCenterOf(pillarCell);
         Vec3 eye = p.getEyePosition();
         double top = sc.y + 0.5;
-        double along = (sc.x - eye.x) * -d.getStepX() + (sc.z - eye.z) * -d.getStepZ();
-        float wantPitch = (float) Mth.clamp(Math.toDegrees(Math.atan2(-(top - eye.y), Math.max(along, 0.02))), 20.0, 89.5);
+        double horiz = Math.hypot(sc.x - eye.x, sc.z - eye.z);
+        float wantPitch = (float) Mth.clamp(Math.toDegrees(Math.atan2(-(top - eye.y), Math.max(horiz, 0.02))), 20.0, 89.5);
         turn(p, baseYaw + 180, wantPitch, 90);
-        if (p.getY() < lineY + 2.0 - 0.01) return;                 // not high enough to place under your feet yet
+        if (p.getY() < lineY + 2.0 - 0.01) return;                // not high enough to place under your feet yet
         eye = p.getEyePosition();
         double yawR = Math.toRadians(p.getYRot()), pitR = Math.toRadians(p.getXRot());
         double lx = -Math.sin(yawR) * Math.cos(pitR), ly = -Math.sin(pitR), lz = Math.cos(yawR) * Math.cos(pitR);
@@ -243,9 +242,59 @@ public class IsrealClient implements ClientModInitializer {
         spamClicks(mc);
     }
 
+    // ================= TELLY =================
+    // ground: face forward, sprint-jump. air: turn back to the edge and right-click when over a gap.
+    // every RISE_EVERY hops: stop, jump straight up, right-click a block under your feet = climb one block.
+    static void telly(Minecraft mc, LocalPlayer p) {
+        Direction d = Direction.fromYRot(baseYaw);
+        mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
+        mc.options.keyShift.setDown(false);
+        mc.options.keyUse.setDown(false);
+        if (layering) { layerTick(mc, p, d); return; }
+
+        boolean onG = p.onGround();
+        if (tWasGround && !onG) hops++;
+        tWasGround = onG;
+
+        mc.options.keySprint.setDown(true);
+        mc.options.keyJump.setDown(true);
+        if (onG) {
+            turn(p, baseYaw, 30, 90);
+            boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - baseYaw)) < 4;
+            if (lined && hops >= RISE_EVERY) { startLayer(); layerTick(mc, p, d); return; }
+            mc.options.keyUp.setDown(lined); mc.options.keyDown.setDown(false);
+            return;
+        }
+        mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);        // momentum carries you
+        boolean overGap = open(mc, standingPos(p, d));
+        boolean descending = p.getDeltaMovement().y < -0.15;
+        if (descending && !overGap) turn(p, baseYaw, 40, 90);
+        else bridge(mc, p, d, 90);
+    }
+
+    // ================= GOD BRIDGE =================
+    // walk backward along the line, aim at the edge and right-click.
+    // every 6 blocks: stop, jump straight up, right-click a block under your feet = next layer, carry on one higher.
+    static void god(Minecraft mc, LocalPlayer p) {
+        Direction d = Direction.fromYRot(baseYaw);
+        mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
+        mc.options.keyShift.setDown(false);
+        mc.options.keyUp.setDown(false);
+        mc.options.keyUse.setDown(false);
+        if (layering) { layerTick(mc, p, d); return; }
+
+        boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - (baseYaw + 180))) < 4;
+        if (lined && p.onGround() && p.position().distanceTo(lastJump) >= GOD_JUMP_EVERY) {
+            startLayer(); layerTick(mc, p, d); return;
+        }
+        mc.options.keyDown.setDown(lined);
+        mc.options.keyJump.setDown(false);
+        bridge(mc, p, d, 90);
+    }
+
     // ================= AIM + REAL RMB (side face) =================
     // Turns toward the side face of the last block of the bridge. When the crosshair, at your current angle,
-    // really is on that face, it presses the right mouse button. The game does the placing.
+    // really is on that face, it right-clicks. The game does the placing.
     static void bridge(Minecraft mc, LocalPlayer p, Direction d, float maxStep) {
         BlockPos cell = standingPos(p, d);
         BlockPos support = null;
@@ -279,7 +328,7 @@ public class IsrealClient implements ClientModInitializer {
         if (t <= 0 || t > 4.5) return;
         double hx = eye.x + lx * t, hy = eye.y + ly * t, hz = eye.z + lz * t;
         double lat = d.getStepX() != 0 ? Math.abs(hz - sc.z) : Math.abs(hx - sc.x);
-        if (lat > 0.4 || hy < sc.y - 0.4 || hy > sc.y + 0.4) return;               // crosshair is not on the side face
+        if (lat > 0.45 || hy < sc.y - 0.45 || hy > sc.y + 0.45) return;            // crosshair is not on the side face
         for (int i = 1; i <= 8; i++) {                                              // nothing in the way
             double f = t * i / 9.0;
             if (!open(mc, BlockPos.containing(eye.x + lx * f, eye.y + ly * f, eye.z + lz * f))) return;
