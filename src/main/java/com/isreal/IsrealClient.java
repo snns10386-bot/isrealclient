@@ -14,13 +14,12 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.item.BlockItem;
 import net.minecraft.world.phys.Vec3;
 
-import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v1.3";
+    public static final String VERSION = "v1.4";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double GOD_JUMP_EVERY = 6.0;
@@ -67,6 +66,11 @@ public class IsrealClient implements ClientModInitializer {
             if (godKey.consumeClick()) toggle(mc, p, Mode.GOD);
         }
 
+        if (mode != Mode.OFF) {                 // never break blocks while bridging
+            mc.options.keyAttack.setDown(false);
+            while (mc.options.keyAttack.consumeClick()) { }
+        }
+
         switch (mode) {
             case TELLY -> telly(mc, p);
             case GOD -> god(mc, p);
@@ -90,6 +94,7 @@ public class IsrealClient implements ClientModInitializer {
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyJump.setDown(false); mc.options.keyShift.setDown(false);
         mc.options.keySprint.setDown(false); mc.options.keyUse.setDown(false);
+        mc.options.keyAttack.setDown(false);
     }
 
     static void look(LocalPlayer p, float yaw, float pitch) {
@@ -111,56 +116,12 @@ public class IsrealClient implements ClientModInitializer {
                                  : new BlockPos(laneX, lineY, Mth.floor(p.getZ()));
     }
 
-    // ================= REAL RIGHT MOUSE BUTTON =================
-    // Route 1 (MH): a genuine right-button press + release into the game's own mouse handler, the exact code your
-    //               physical mouse runs. The game then places the block and swings the arm.
-    // Route 2 (GL): the same press through GLFW's registered callback.
-    // Route 3 (KM): the game's click counter for the use key.
-    // Route 4 (HOLD): holds RMB (slow, ~5/s). Names are looked up at runtime so 26.3 renames cannot break the build.
+    // ================= RIGHT CLICK (right button ONLY) =================
+    // Route KM: the game's own click counter for the USE key (right mouse button). The game then places the
+    //           block at whatever the crosshair is on and swings the arm.
+    // Route GL: a right-button (button 1) event through GLFW's registered mouse callback.
+    // Route HOLD: holds RMB (slow). Names are looked up at runtime so 26.3 renames cannot break the build.
     static boolean rmbClick(Minecraft mc) {
-        long win = mc.getWindow().handle();
-        try {
-            Object mh = null;
-            for (Field f : Minecraft.class.getDeclaredFields()) {
-                if (f.getType().getSimpleName().equals("MouseHandler")) { f.setAccessible(true); mh = f.get(mc); break; }
-            }
-            if (mh != null) {
-                for (Method m : mh.getClass().getDeclaredMethods()) {
-                    String n = m.getName().toLowerCase();
-                    if (!(n.contains("button") || n.contains("press"))) continue;
-                    Class<?>[] t = m.getParameterTypes();
-                    if (t.length < 3 || t[0] != long.class) continue;
-                    m.setAccessible(true);
-                    if (t.length == 4 && t[1] == int.class && t[2] == int.class && t[3] == int.class) {
-                        m.invoke(mh, win, 1, 1, 0); m.invoke(mh, win, 1, 0, 0);
-                        route = "MH"; return true;
-                    }
-                    if (t.length == 3 && t[1].isRecord() && t[2] == int.class) {
-                        Object info = null;
-                        for (Constructor<?> c : t[1].getDeclaredConstructors()) {
-                            Class<?>[] ct = c.getParameterTypes();
-                            if (ct.length == 2 && ct[0] == int.class && ct[1] == int.class) { c.setAccessible(true); info = c.newInstance(1, 0); break; }
-                        }
-                        if (info != null) {
-                            m.invoke(mh, win, info, 1); m.invoke(mh, win, info, 0);
-                            route = "MH"; return true;
-                        }
-                    }
-                }
-            }
-        } catch (Throwable ignored) { }
-        try {
-            Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW");
-            Class<?> cbI = Class.forName("org.lwjgl.glfw.GLFWMouseButtonCallbackI");
-            Method set = glfw.getMethod("glfwSetMouseButtonCallback", long.class, cbI);
-            Object prev = set.invoke(null, win, (Object) null);
-            if (prev != null) {
-                set.invoke(null, win, prev);
-                Method inv = cbI.getMethod("invoke", long.class, int.class, int.class, int.class);
-                inv.invoke(prev, win, 1, 1, 0); inv.invoke(prev, win, 1, 0, 0);
-                route = "GL"; return true;
-            }
-        } catch (Throwable ignored) { }
         try {
             Object key = null;
             for (Field f : KeyMapping.class.getDeclaredFields()) {
@@ -175,6 +136,19 @@ public class IsrealClient implements ClientModInitializer {
                         m.setAccessible(true); m.invoke(null, key); route = "KM"; return true;
                     }
                 }
+            }
+        } catch (Throwable ignored) { }
+        try {
+            long win = mc.getWindow().handle();
+            Class<?> glfw = Class.forName("org.lwjgl.glfw.GLFW");
+            Class<?> cbI = Class.forName("org.lwjgl.glfw.GLFWMouseButtonCallbackI");
+            Method set = glfw.getMethod("glfwSetMouseButtonCallback", long.class, cbI);
+            Object prev = set.invoke(null, win, (Object) null);
+            if (prev != null) {
+                set.invoke(null, win, prev);
+                Method inv = cbI.getMethod("invoke", long.class, int.class, int.class, int.class);
+                inv.invoke(prev, win, 1, 1, 0); inv.invoke(prev, win, 1, 0, 0);     // button 1 = RIGHT
+                route = "GL"; return true;
             }
         } catch (Throwable ignored) { }
         return false;
@@ -243,8 +217,6 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     // ================= TELLY =================
-    // ground: face forward, sprint-jump. air: turn back to the edge and right-click when over a gap.
-    // every RISE_EVERY hops: stop, jump straight up, right-click a block under your feet = climb one block.
     static void telly(Minecraft mc, LocalPlayer p) {
         Direction d = Direction.fromYRot(baseYaw);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
@@ -273,8 +245,6 @@ public class IsrealClient implements ClientModInitializer {
     }
 
     // ================= GOD BRIDGE =================
-    // walk backward along the line, aim at the edge and right-click.
-    // every 6 blocks: stop, jump straight up, right-click a block under your feet = next layer, carry on one higher.
     static void god(Minecraft mc, LocalPlayer p) {
         Direction d = Direction.fromYRot(baseYaw);
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
@@ -292,9 +262,7 @@ public class IsrealClient implements ClientModInitializer {
         bridge(mc, p, d, 90);
     }
 
-    // ================= AIM + REAL RMB (side face) =================
-    // Turns toward the side face of the last block of the bridge. When the crosshair, at your current angle,
-    // really is on that face, it right-clicks. The game does the placing.
+    // ================= AIM + RIGHT CLICK (side face) =================
     static void bridge(Minecraft mc, LocalPlayer p, Direction d, float maxStep) {
         BlockPos cell = standingPos(p, d);
         BlockPos support = null;
