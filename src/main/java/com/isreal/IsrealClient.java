@@ -20,11 +20,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v1.8";
+    public static final String VERSION = "v1.9";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double LAYER_EVERY = 6.0;           // god bridge: rise one layer every 6 blocks
-    public static final int RISE_HOPS = 1;                  // telly: rise one layer on EVERY hop
+    public static final int TELLY_UP_HOPS = 3;              // telly: climb one block on this many hops in a row...
+    public static final int TELLY_FLAT_HOPS = 2;            // ...then stay level for this many hops, repeat
     public static final int TURN_AT = 5;                    // telly: turn back this many ticks into the jump
     public static KeyMapping menuKey, tellyKey, godKey;
 
@@ -39,7 +40,7 @@ public class IsrealClient implements ClientModInitializer {
 
     // layer rising state (shared)
     static boolean riseWanted, wasGround = true;
-    static int hops, airTicks;
+    static int hops, airTicks, tellyHop;
     static Vec3 lastLayer = Vec3.ZERO;
     static BlockPos stepCell = null;
 
@@ -83,7 +84,13 @@ public class IsrealClient implements ClientModInitializer {
         if (stepCell != null && !open(mc, stepCell)) {          // the step block is down
             riseWanted = false; hops = 0; lastLayer = p.position(); stepCell = null;
         }
-        if (wasGround && !onG) hops++;                          // took off
+        if (wasGround && !onG) {                                // took off
+            hops++;
+            if (mode == Mode.TELLY) {                           // decide this hop: climb, or stay level
+                riseWanted = (tellyHop % (TELLY_UP_HOPS + TELLY_FLAT_HOPS)) < TELLY_UP_HOPS;
+                tellyHop++;
+            }
+        }
         if (!wasGround && onG && riseWanted) {                  // landed without rising: try again
             riseWanted = false; stepCell = null; hops = 0;
             lastLayer = p.position().add(-d.getStepX() * 3.0, 0, -d.getStepZ() * 3.0);
@@ -103,7 +110,7 @@ public class IsrealClient implements ClientModInitializer {
         lineY = p.blockPosition().below().getY();
         laneX = p.blockPosition().getX(); laneZ = p.blockPosition().getZ();
         lastLayer = p.position(); clickBank = 0;
-        riseWanted = false; hops = 0; airTicks = 0; stepCell = null; wasGround = p.onGround();
+        riseWanted = false; hops = 0; airTicks = 0; tellyHop = 0; stepCell = null; wasGround = p.onGround();
     }
 
     static void release(Minecraft mc) {
@@ -184,13 +191,12 @@ public class IsrealClient implements ClientModInitializer {
     // ground: face forward, hold W, jump.
     // first part of the jump: face forward, keep W, fly as far as you can.
     // then turn back (over about 2 ticks), let go of W, right-click blocks from the last block all the way to under
-    // you, then a step on top so you land one layer higher.
+    // you. On a climbing hop a step goes on top so you land one layer higher; on a flat hop it does not.
     // before landing: turn forward again. Landing: hold W, jump, repeat.
     static void telly(Minecraft mc, LocalPlayer p, Direction d) {
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false); mc.options.keyUse.setDown(false);
         mc.options.keySprint.setDown(true);
-        if (!riseWanted && hops >= RISE_HOPS) riseWanted = true;
 
         if (p.onGround()) {
             airTicks = 0;
@@ -211,7 +217,7 @@ public class IsrealClient implements ClientModInitializer {
         boolean gap = open(mc, standingPos(p, d));
         boolean descending = p.getDeltaMovement().y < -0.1;
         if (gap) { bridge(mc, p, d); return; }                  // fill from the last block to under you first
-        if (riseWanted && tryStep(mc, p, d, 0.0)) return;       // then the step on top
+        if (riseWanted && tryStep(mc, p, d, 0.0)) return;       // then the step on top (climbing hops only)
         if (descending) aimTo(p, baseYaw, 30);                  // everything is down: face forward before landing
         else aimTo(p, baseYaw + 180, 75);                       // otherwise stay turned back until it is time
     }
