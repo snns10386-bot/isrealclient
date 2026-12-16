@@ -20,12 +20,12 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 
 public class IsrealClient implements ClientModInitializer {
-    public static final String VERSION = "v1.6";
+    public static final String VERSION = "v1.7";
     public static float crosshairScale = 1.0f;
     public static final double CPS = 35.0;
     public static final double LAYER_EVERY = 6.0;           // god bridge: rise one layer every 6 blocks
-    public static final int RISE_HOPS = 4;                  // telly: rise one layer every 4 hops
-    public static final int TURN_AT = 5;                    // telly: turn around this many ticks into the jump
+    public static final int RISE_HOPS = 1;                  // telly: rise one layer on EVERY hop
+    public static final int TURN_AT = 5;                    // telly: flick back this many ticks into the jump
     public static KeyMapping menuKey, tellyKey, godKey;
 
     // unused leftovers so the old mixin files still compile; they never trigger
@@ -76,14 +76,14 @@ public class IsrealClient implements ClientModInitializer {
         Direction d = Direction.fromYRot(baseYaw);
         boolean onG = p.onGround();
         if (onG) {                                              // always know which layer you are really on
-            int ly = Mth.floor(p.getY() - 1.0E-3) - 1;
+            int ly = Mth.floor(p.getY() - 1.0E-3);              // the block you are standing on
             if (Math.abs(ly - lineY) <= 2) lineY = ly;
         }
         if (stepCell != null && !open(mc, stepCell)) {          // the step block is down
             riseWanted = false; hops = 0; lastLayer = p.position(); stepCell = null;
         }
         if (wasGround && !onG) hops++;                          // took off
-        if (!wasGround && onG && riseWanted) {                  // landed without rising: try again later
+        if (!wasGround && onG && riseWanted) {                  // landed without rising: try again
             riseWanted = false; stepCell = null; hops = 0;
             lastLayer = p.position().add(-d.getStepX() * 3.0, 0, -d.getStepZ() * 3.0);
         }
@@ -178,9 +178,10 @@ public class IsrealClient implements ClientModInitializer {
 
     // ================= TELLY =================
     // ground: face forward, hold W, jump.
-    // first part of the jump: keep facing forward with W held, fly as far as possible.
-    // then: turn around, let go of W, right-click blocks from the last block all the way to under you.
-    // landing: turn forward again, hold W, jump, repeat. Every RISE_HOPS hops the rise puts a step under your landing.
+    // first part of the jump: face forward, keep W, fly as far as you can.
+    // then FLICK back, let go of W, right-click blocks from the last block all the way to under you, then put
+    // a step on top so you land one layer higher.
+    // landing: flick forward, hold W, jump, repeat.
     static void telly(Minecraft mc, LocalPlayer p, Direction d) {
         mc.options.keyLeft.setDown(false); mc.options.keyRight.setDown(false);
         mc.options.keyShift.setDown(false); mc.options.keyUse.setDown(false);
@@ -189,7 +190,7 @@ public class IsrealClient implements ClientModInitializer {
 
         if (p.onGround()) {
             airTicks = 0;
-            turn(p, baseYaw, 30, 90);
+            turn(p, baseYaw, 30, 180);                          // flick forward
             boolean lined = Math.abs(Mth.wrapDegrees(p.getYRot() - baseYaw)) < 4;
             mc.options.keyUp.setDown(lined); mc.options.keyDown.setDown(false);
             mc.options.keyJump.setDown(lined);
@@ -198,13 +199,13 @@ public class IsrealClient implements ClientModInitializer {
         airTicks++;
         mc.options.keyJump.setDown(false);
         if (airTicks <= TURN_AT) {                              // out phase: face forward, keep W, go as far as you can
-            turn(p, baseYaw, 30, 90);
+            turn(p, baseYaw, 30, 180);
             mc.options.keyUp.setDown(true); mc.options.keyDown.setDown(false);
             return;
         }
         mc.options.keyUp.setDown(false); mc.options.keyDown.setDown(false);        // back phase: coast, turned around
         if (riseWanted && !needSide(mc, p, d) && tryStep(mc, p, d, 0.0)) return;
-        bridge(mc, p, d, 90);
+        bridge(mc, p, d, 180);                                  // flick back and place
     }
 
     // ================= GOD BRIDGE =================
@@ -223,7 +224,7 @@ public class IsrealClient implements ClientModInitializer {
         mc.options.keyJump.setDown(jump);
 
         if (!onG && riseWanted && !needSide(mc, p, d) && tryStep(mc, p, d, lined ? 0.0196 : 0.0)) return;
-        bridge(mc, p, d, 90);
+        bridge(mc, p, d, 180);
     }
 
     // a step (one block higher) directly ahead: hop up onto it like a normal jump
@@ -249,8 +250,8 @@ public class IsrealClient implements ClientModInitializer {
         return null;
     }
 
-    // Put a block on TOP of the bridge block under you, at the moment you are still above it and about to come down
-    // on it, so you land one layer higher. Right-click on the top face.
+    // Put a block on TOP of the bridge block under you, while you are still above it and about to come down on it,
+    // so you land one layer higher. Right-click on the top face.
     static boolean tryStep(Minecraft mc, LocalPlayer p, Direction d, double accel) {
         if (!hasBlocks(p)) return false;
         if (p.getY() <= lineY + 2.0 + 0.02) return false;         // already too low to place under yourself
@@ -270,7 +271,7 @@ public class IsrealClient implements ClientModInitializer {
         double horiz = Math.sqrt(dx * dx + dz * dz);
         float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
         float pitch = (float) Mth.clamp(Math.toDegrees(Math.atan2(-dy, Math.max(horiz, 0.02))), -90.0, 90.0);
-        turn(p, yaw, pitch, 90);
+        turn(p, yaw, pitch, 180);
 
         AABB cell = new AABB(step.getX(), step.getY(), step.getZ(), step.getX() + 1.0, step.getY() + 1.0, step.getZ() + 1.0);
         if (p.getBoundingBox().intersects(cell)) return true;     // still inside the spot: keep aiming, wait
